@@ -1,0 +1,58 @@
+# Copy this file to config.yaml and edit. config.yaml is gitignored.
+# After editing, run `docker compose up -d` — the render init container regenerates
+# mediamtx + nginx configs from this file every time the stack starts.
+
+network:
+  # LAN IP of the host running this stack. Advertised as a WebRTC ICE candidate,
+  # so every viewer must be able to reach this address. If you change it later,
+  # delete certs/ to force the self-signed cert to be regenerated for the new SAN.
+  lan_ip: 192.168.1.10
+
+  # Optional DNS name added to the cert SAN. Leave unset if you only browse by IP.
+  # hostname: cameras.lan
+
+  # Optional Basic Auth realm shown in the browser prompt.
+  # realm: CamGrid
+
+  # Optional. Value for MediaMTX's `webrtcAllowOrigin` (the CORS
+  # Access-Control-Allow-Origin header on WHEP responses). Defaults to '*',
+  # which is safe in this stack because MediaMTX only listens on 127.0.0.1 —
+  # the browser reaches it via nginx, which already enforces Basic Auth and
+  # per-camera ACLs. Set to e.g. 'https://192.168.1.10' to lock CORS down to
+  # one specific origin (defense in depth). Only one origin is supported.
+  # webrtc_allow_origin: 'https://192.168.1.10'
+
+  # Optional. Browser tab/window title. Defaults to "CamGrid".
+  # When a camera tile is maximized, its name is prepended:
+  #   "Reception — Office Cameras"
+  # Stick to plain ASCII (letters, digits, spaces, hyphens) to avoid escaping issues.
+  # title: Office Cameras
+
+# RTSP source URL template. {channel} is substituted per-camera below.
+# ${RTSP_USER} and ${RTSP_PASS} come from .env so this file can be shared without leaking creds.
+rtsp:
+  url_template: "rtsp://${RTSP_USER}:${RTSP_PASS}@192.168.1.20:554/cam/realmonitor?channel={channel}&subtype=1"
+
+# Camera names must be alphanumeric (used as nginx variable names) and are
+# case-sensitive in URLs. Channel is whatever your NVR uses (often 1-indexed).
+cameras:
+  - { name: Front,    channel: 1 }
+  - { name: Backyard, channel: 2 }
+  - { name: Garage,   channel: 3 }
+  - { name: Porch,    channel: 4 }
+
+# Usernames must be 1-32 chars, start with a letter/digit/underscore, and contain
+# only letters, digits, '_', '.', or '-' (substituted into nginx config & htpasswd
+# without escaping, so colons/whitespace/newlines are rejected).
+# password_hash is a bcrypt hash. Generate one with:
+#   htpasswd -nB <username>
+# (the ':' separator is stripped — copy only the part after the colon)
+# cameras: list of camera names this user can view. Empty list = no access.
+users:
+  - username: admin
+    password_hash: "$2y$10$REPLACE_THIS_WITH_A_REAL_HASH"
+    cameras: [Front, Backyard, Garage, Porch]
+
+  - username: alice
+    password_hash: "$2y$10$REPLACE_THIS_WITH_A_REAL_HASH"
+    cameras: [Front, Porch]

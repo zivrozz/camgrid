@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CamGrid</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ccc;
+               font: 12px system-ui, sans-serif; overflow: hidden; }
+  .grid {
+    display: grid;
+    /* `--cols` and `--rows` are set from JS once /api/me returns the camera
+       count (cols = ceil(sqrt(N)), rows = ceil(N/cols)). Both must be
+       *explicit* tracks (not `grid-auto-rows`) so the maximize rule's
+       `grid-row: 1 / -1` spans the full grid. */
+    --cols: 2;
+    --rows: 2;
+    grid-template-columns: repeat(var(--cols), 1fr);
+    grid-template-rows: repeat(var(--rows), minmax(0, 1fr));
+    gap: 4px;
+    height: 100vh;
+    /* `100dvh` shrinks/grows with mobile address-bar chrome so the bottom
+       tile isn't hidden behind it. Falls back to 100vh on older browsers. */
+    height: 100dvh;
+  }
+  .tile { position: relative; background: #111; overflow: hidden; cursor: zoom-in; }
+  .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+  .label, .status {
+    position: absolute; padding: 2px 6px; border-radius: 3px;
+    background: rgba(0,0,0,.6); pointer-events: none;
+  }
+  .label  { top: 4px; left: 6px; padding-left: 16px; }
+  .status { bottom: 4px; right: 6px; }
+  .status.live  { color: #6f6; }
+  .status.error { color: #f66; }
+  /* MediaMTX-side health dot — sits inside the label to its left.
+     gray = unknown, green = ready, red = configured but not ready (NVR
+     unreachable / on-demand not yet pulled). Distinguishes "stream
+     never started" from "WHEP succeeded but nothing's flowing". */
+  .health {
+    position: absolute; left: 6px; top: 50%; transform: translateY(-50%);
+    width: 8px; height: 8px; border-radius: 50%; background: #888;
+  }
+  .health.ready    { background: #6f6; }
+  .health.notready { background: #f66; }
+  .controls {
+    position: absolute; top: 4px; right: 6px;
+    display: flex; gap: 4px; z-index: 2;
+  }
+  .controls button, .btn-snap {
+    background: rgba(0,0,0,.6); color: #ccc; border: 0; border-radius: 3px;
+    padding: 4px 8px; cursor: pointer; font: inherit; line-height: 1;
+  }
+  .controls button:hover, .btn-snap:hover { background: rgba(0,0,0,.85); color: #fff; }
+  .btn-snap { position: absolute; bottom: 4px; left: 6px; z-index: 2; }
+  /* Global "PiP All" toggle — floats over the grid, screen-centered,
+     semi-transparent so it doesn't fully obscure whichever tile sits under it. */
+  .pip-all {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    z-index: 10;
+    background: rgba(0,0,0,.6); color: #ccc; border: 0; border-radius: 3px;
+    padding: 6px; cursor: pointer; font: inherit; line-height: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .pip-all svg { width: 18px; height: 18px; display: block; }
+  .pip-all:hover { background: rgba(0,0,0,.85); color: #fff; }
+  /* Hide PiP All while a tile is maximized — it sits dead-center and would
+     otherwise obscure the focused stream. Restored automatically on Esc/click. */
+  body:has(.grid.has-maximized) .pip-all { display: none; }
+  /* Click a tile -> hide the others, span the maximized one across the grid. */
+  .grid.has-maximized > .tile { display: none; }
+  .grid.has-maximized > .tile.maximized {
+    display: block;
+    grid-column: 1 / -1;
+    grid-row: 1 / -1;
+    cursor: zoom-out;
+  }
+  /* Portrait phones: vertical stack, one tile per row. 2x2 squeezes each
+     tile to ~half-width which letterboxes 16:9 video heavily, and the
+     resulting 50%-wide buttons are too small to tap. Single-column auto-
+     rows means N tiles each get 1/N of the viewport height. Click-to-
+     maximize is unchanged (the .has-maximized rule above still applies). */
+  @media (max-width: 600px) and (orientation: portrait) {
+    /* Phones: stack all tiles vertically regardless of N. The JS-set --cols
+       still applies on desktop/landscape. */
+    .grid {
+      grid-template-columns: 1fr;
+      grid-template-rows: repeat(var(--tiles, 1), minmax(0, 1fr));
+    }
+    /* Bigger tap targets so PiP/Snap aren't fat-finger traps. */
+    .controls button, .btn-snap { padding: 8px 12px; font-size: 14px; }
+    .label, .status  { font-size: 13px; }
+  }
+</style>
+</head>
+<body>
+<button id="pip-all" class="pip-all" type="button" title="Picture-in-Picture (all cameras)" aria-label="Picture-in-Picture (all cameras)">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <polyline points="15 3 21 3 21 9"></polyline>
+    <polyline points="9 21 3 21 3 15"></polyline>
+    <line x1="21" y1="3" x2="14" y2="10"></line>
+    <line x1="3" y1="21" x2="10" y2="14"></line>
+  </svg>
+</button>
+<div class="grid" id="grid"></div>
+<script>
+  // WHEP is reverse-proxied by nginx at /<name>/whep — same origin as this page,
+  // so the browser sends Basic Auth credentials automatically once they're entered.
+  // The actual list of cameras to render comes from /api/me (per-user ACL).
+  // Empty fallback: if /api/me is unreachable the grid renders empty rather than
+  // guessing camera names that may not exist in this deploy.
+  const FALLBACK_STREAMS = [];
+  const RECONNECT_MS = 3000;
+
+  const grid = document.getElementById('grid');
+
+  // Browser tab title. Replaced by network.title from /api/me on load; falls
+  // back to whatever the <title> tag holds. Suffixed with the camera name when
+  // a tile is maximized so the focused stream is visible from the taskbar.
+  let BASE_TITLE = document.title;
+
+  function toggleMaximized(tile) {
+    const wasMax = tile.classList.contains('maximized');
+    grid.querySelectorAll('.tile.maximized').forEach((t) => t.classList.remove('maximized'));
+    if (!wasMax) tile.classList.add('maximized');
+    grid.classList.toggle('has-maximized', !wasMax);
+    if (!wasMax) {
+      const name = tile.querySelector('.label-text').textContent;
+      document.title = `${name} — ${BASE_TITLE}`;
+    } else {
+      document.title = BASE_TITLE;
+    }
+  }
+
+  function makeTile(name) {
+    const tile = document.createElement('div');
+    tile.className = 'tile';
+    tile.innerHTML = `
+      <video autoplay muted playsinline></video>
+      <div class="label"><span class="health" title="health: unknown"></span><span class="label-text"></span></div>
+      <div class="controls">
+        <button class="btn-pip" type="button" title="Picture-in-Picture">PiP</button>
+      </div>
+      <button class="btn-snap" type="button" title="Snapshot">Snap</button>
+      <div class="status">connecting…</div>
+    `;
+    tile.querySelector('.label-text').textContent = name;
+    tile.addEventListener('click', () => toggleMaximized(tile));
+
+    const video   = tile.querySelector('video');
+    const pipBtn  = tile.querySelector('.btn-pip');
+    const snapBtn = tile.querySelector('.btn-snap');
+
+    snapBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // videoWidth/Height are 0 until the first frame arrives — bail out instead of
+      // saving a 0x0 PNG.
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!w || !h) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      canvas.getContext('2d').drawImage(video, 0, 0, w, h);
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const ts = new Date().toISOString().replace(/[:.]/g, '-');
+        a.href = url;
+        a.download = `${name}-${ts}.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }, 'image/png');
+    });
+
+    // Hide PiP button if the browser doesn't support it (Firefox prior to PiP API, etc.)
+    if (!document.pictureInPictureEnabled) {
+      pipBtn.style.display = 'none';
+    }
+    pipBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        if (document.pictureInPictureElement === video) {
+          await document.exitPictureInPicture();
+        } else {
+          await video.requestPictureInPicture();
+        }
+      } catch (err) {
+        console.error(`PiP failed for ${name}:`, err);
+      }
+    });
+
+    grid.appendChild(tile);
+    return {
+      video,
+      status: tile.querySelector('.status'),
+      health: tile.querySelector('.health'),
+    };
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const max = grid.querySelector('.tile.maximized');
+    if (max) toggleMaximized(max);
+  });
+
+  // "PiP All" — move the entire grid into a Document Picture-in-Picture window.
+  // Relocating the .grid element across documents keeps each <video>'s srcObject
+  // and its RTCPeerConnection alive, so streams don't restart. Closing the PIP
+  // window moves the grid back into the main document.
+  const pipAllBtn = document.getElementById('pip-all');
+  let pipWindow = null;
+  if (!('documentPictureInPicture' in window)) {
+    pipAllBtn.style.display = 'none';
+  }
+  pipAllBtn.addEventListener('click', async () => {
+    if (pipWindow && !pipWindow.closed) { pipWindow.close(); return; }
+    try {
+      pipWindow = await window.documentPictureInPicture.requestWindow({
+        width: window.innerWidth,
+        height: window.innerHeight,
+      });
+      for (const sheet of document.querySelectorAll('style, link[rel="stylesheet"]')) {
+        pipWindow.document.head.appendChild(sheet.cloneNode(true));
+      }
+      pipWindow.document.body.style.margin = '0';
+      pipWindow.document.body.style.background = '#000';
+      pipWindow.document.body.appendChild(grid);
+      // Esc-to-unmaximize works inside the PIP window too.
+      pipWindow.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        const max = grid.querySelector('.tile.maximized');
+        if (max) toggleMaximized(max);
+      });
+      pipWindow.addEventListener('pagehide', () => {
+        document.body.appendChild(grid);
+        pipWindow = null;
+      });
+    } catch (err) {
+      console.error('PiP All failed:', err);
+    }
+  });
+
+  function setStatus(el, text, kind) {
+    el.textContent = text;
+    el.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  async function startWhep(name, video, status) {
+    const whepUrl = `/${name}/whep`;
+    const pc = new RTCPeerConnection();
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    let reconnecting = false;
+    const reconnect = (reason) => {
+      if (reconnecting) return;
+      reconnecting = true;
+      setStatus(status, reason, 'error');
+      try { pc.close(); } catch {}
+      setTimeout(() => startWhep(name, video, status), RECONNECT_MS);
+    };
+
+    pc.ontrack = (e) => {
+      video.srcObject = e.streams[0];
+      setStatus(status, 'live', 'live');
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' ||
+          pc.connectionState === 'closed') {
+        reconnect(pc.connectionState);
+      }
+    };
+
+    try {
+      await pc.setLocalDescription(await pc.createOffer());
+
+      // Wait for ICE gathering (no-trickle WHEP — single POST with full SDP)
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        const onChange = () => {
+          if (pc.iceGatheringState === 'complete') {
+            pc.removeEventListener('icegatheringstatechange', onChange);
+            resolve();
+          }
+        };
+        pc.addEventListener('icegatheringstatechange', onChange);
+      });
+
+      const res = await fetch(whepUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/sdp' },
+        body: pc.localDescription.sdp,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const sdp = await res.text();
+      await pc.setRemoteDescription({ type: 'answer', sdp });
+    } catch (err) {
+      reconnect('error: ' + err.message);
+    }
+  }
+
+  async function getAllowedStreams() {
+    try {
+      const res = await fetch('/api/me');
+      if (!res.ok) return FALLBACK_STREAMS;
+      const me = await res.json();
+      if (me.title) {
+        BASE_TITLE = me.title;
+        document.title = BASE_TITLE;
+      }
+      const list = (me.cameras || '').split(',').filter(Boolean);
+      return list.length ? list : FALLBACK_STREAMS;
+    } catch {
+      return FALLBACK_STREAMS;
+    }
+  }
+
+  // Polls MediaMTX's paths/list (proxied through nginx) and reflects each
+  // path's `ready` state on the matching tile. Independent of WHEP — answers
+  // "is mediamtx actually pulling from the NVR?" rather than "is my browser
+  // receiving frames?".
+  const HEALTH_POLL_MS = 3000;
+  function startHealthPolling(tilesByName) {
+    let stopped = false;
+    async function tick() {
+      try {
+        const res = await fetch('/api/paths/list');
+        if (res.ok) {
+          const data = await res.json();
+          const byName = Object.create(null);
+          for (const item of data.items || []) byName[item.name] = item;
+          for (const [name, t] of Object.entries(tilesByName)) {
+            const item = byName[name];
+            const ready = !!(item && item.ready);
+            t.health.classList.toggle('ready', ready);
+            t.health.classList.toggle('notready', !!item && !ready);
+            t.health.title = item ? `mediamtx: ${ready ? 'ready' : 'not ready'}` : 'health: unknown';
+          }
+        }
+      } catch { /* network blip — keep polling */ }
+      if (!stopped) setTimeout(tick, HEALTH_POLL_MS);
+    }
+    tick();
+  }
+
+  (async () => {
+    const streams = await getAllowedStreams();
+    if (!streams.length) {
+      grid.innerHTML = '<div style="padding:1em">No cameras assigned to this user.</div>';
+      return;
+    }
+    // Square-ish layout: cols = ceil(sqrt(N)), rows = ceil(N/cols). Both
+    // tracks must be explicit so the maximize rule (`grid-row: 1 / -1`) spans
+    // the whole grid. `--tiles` is consumed by the portrait media query, which
+    // stacks all N tiles vertically.
+    const cols = Math.ceil(Math.sqrt(streams.length));
+    const rows = Math.ceil(streams.length / cols);
+    grid.style.setProperty('--cols', cols);
+    grid.style.setProperty('--rows', rows);
+    grid.style.setProperty('--tiles', streams.length);
+    const tiles = {};
+    for (const name of streams) {
+      const t = makeTile(name);
+      tiles[name] = t;
+      startWhep(name, t.video, t.status);
+    }
+    startHealthPolling(tiles);
+  })();
+</script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+# Local-dev override (Windows / macOS Docker Desktop only).
+# Auto-loaded by `docker compose` if present — would break a host-networking deploy.
+docker-compose.override.yml
+
+# Real config + secrets — copy from config.example.yaml / .env.example.
+config.yaml
+.env
+
+# Real compose file — copy from docker-compose.yml.example.
+# Gitignored so per-deploy edits (image pins, extra services, etc.) stay local.
+docker-compose.yml
+
+# Generated each time the stack starts. Source of truth lives in config.yaml.
+runtime/
+
+# mkcert / self-signed material — never commit private keys.
+certs/
+
+# Legacy htpasswd from before config.yaml drove user generation.
+htpasswd
+
+# Bare-metal / systemd deploy artifacts — kept locally, not for the public repo.
+install.sh
+mediamtx.service
+camera-wall.service
+
+# Site-specific deploy scripts and notes — local-only.
+private/
+
+# Claude Code project state (permissions, local notes).
+.claude/
+
+# Old static configs replaced by templates/ + render/. Kept on disk as a fallback
+# until the new render path is verified.
+mediamtx.yml
+nginx-camera-wall.conf

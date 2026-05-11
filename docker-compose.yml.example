@@ -1,0 +1,51 @@
+# Three services:
+#   1. config-render — init container; reads config.yaml + .env and writes runtime/.
+#                      Also generates a self-signed cert into certs/ if one isn't there.
+#   2. mediamtx      — WHEP signaling + WebRTC media; host networking so ICE candidates
+#                      match the LAN IP from config.yaml.
+#   3. web           — nginx; serves the page and reverse-proxies WHEP to mediamtx with
+#                      Basic Auth + per-camera ACLs (also host networking).
+#
+# Container names are not pinned — Docker auto-prefixes them with the project name
+# (the directory you ran `docker compose up` from), so cloning as `camgrid/` produces
+# `camgrid-mediamtx-1`, `camgrid-web-1`, etc.
+
+services:
+  config-render:
+    build: ./render
+    restart: "no"
+    env_file:
+      - .env
+    volumes:
+      - ./config.yaml:/config.yaml:ro
+      - ./templates:/templates:ro
+      - ./runtime:/runtime
+      - ./certs:/certs
+
+  mediamtx:
+    image: bluenviron/mediamtx:latest  # pin to e.g. :1.9.3 for production
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      config-render:
+        condition: service_completed_successfully
+    # Directory mount (not per-file) — see nginx-bootstrap.conf for why.
+    volumes:
+      - ./runtime:/runtime:ro
+    command: ["/runtime/mediamtx.yml"]
+
+  web:
+    image: nginx:alpine
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      config-render:
+        condition: service_completed_successfully
+    # nginx-bootstrap.conf (committed, static) is the only per-file mount —
+    # safe because its source always exists. It includes runtime/nginx.conf,
+    # which the init container generates inside the runtime/ dir mount.
+    volumes:
+      - ./web:/usr/share/nginx/html:ro
+      - ./nginx-bootstrap.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./runtime:/etc/nginx/runtime:ro
+      - ./certs:/etc/nginx/certs:ro

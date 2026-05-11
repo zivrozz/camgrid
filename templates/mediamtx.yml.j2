@@ -1,0 +1,28 @@
+logLevel: info
+logDestinations: [stdout]
+
+# WebRTC (browser viewer) — HTTP signaling on localhost; nginx proxies /<cam>/whep here.
+webrtc: yes
+webrtcAddress: 127.0.0.1:8889
+webrtcEncryption: no
+webrtcAllowOrigin: '{{ network.webrtc_allow_origin | default("*") }}'
+webrtcICEUDPMuxAddress: :8189
+# LAN IP that ICE candidates advertise. Required because webrtcAddress is localhost.
+webrtcAdditionalHosts: [{{ network.lan_ip }}]
+
+# RTSP server kept on for debugging (vlc rtsp://<lan_ip>:8554/<cam>).
+rtsp: yes
+rtspAddress: :8554
+rtmp: no
+hls: no
+srt: no
+
+api: yes
+apiAddress: 127.0.0.1:9997
+
+paths:
+{% for cam in cameras %}
+  {{ cam.name }}:
+    source: '{{ cam.source }}'
+    sourceOnDemand: yes
+{% endfor %}
