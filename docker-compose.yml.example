@@ -38,7 +38,9 @@ services:
     command: ["/runtime/mediamtx.yml"]
 
   web:
-    image: nginx:alpine
+    # Pinned so a `docker compose pull` can't change nginx unnoticed; run
+    # `nginx -t` against runtime/ with the new image before bumping.
+    image: nginx:1.31.11-alpine
     restart: unless-stopped
     network_mode: host
     depends_on:
