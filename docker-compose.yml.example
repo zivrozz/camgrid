@@ -26,7 +26,7 @@ services:
     # Pinned: templates/mediamtx.yml.j2 is written for this version, and MediaMTX
     # refuses to start on config keys it doesn't know (or may turn on new
     # listeners by default). Re-test the template before bumping.
-    image: bluenviron/mediamtx:1.21.4
+    image: bluenviron/mediamtx:1.22.1
     restart: unless-stopped
     network_mode: host
     depends_on:

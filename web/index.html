@@ -331,7 +331,9 @@
           for (const item of data.items || []) byName[item.name] = item;
           for (const [name, t] of Object.entries(tilesByName)) {
             const item = byName[name];
-            const ready = !!(item && item.ready);
+            // `available` replaced `ready`, which MediaMTX 1.22 deprecates; keep the
+            // fallback so the dots also work against an older MediaMTX.
+            const ready = !!(item && (item.available ?? item.ready));
             t.health.classList.toggle('ready', ready);
             t.health.classList.toggle('notready', !!item && !ready);
             t.health.title = item ? `mediamtx: ${ready ? 'ready' : 'not ready'}` : 'health: unknown';
