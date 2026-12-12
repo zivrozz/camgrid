@@ -41,18 +41,36 @@ cameras:
   - { name: Garage,   channel: 3 }
   - { name: Porch,    channel: 4 }
 
+# Optional. Named sets of cameras, so permissions can be granted per group
+# instead of repeating camera lists on every user. Value is a list of camera
+# names, or "*" (quoted — a bare * is YAML syntax) for every camera, including
+# ones added later. Group names follow the same rules as usernames.
+groups:
+  admins: "*"
+  family: [Front, Backyard, Porch]
+  delivery: [Front]
+
 # Usernames must be 1-32 chars, start with a letter/digit/underscore, and contain
 # only letters, digits, '_', '.', or '-' (substituted into nginx config & htpasswd
 # without escaping, so colons/whitespace/newlines are rejected).
 # password_hash is a bcrypt hash. Generate one with:
 #   htpasswd -nB <username>
 # (the ':' separator is stripped — copy only the part after the colon)
-# cameras: list of camera names this user can view. Empty list = no access.
+# A user can see the union of:
+#   groups:  list of group names from above
+#   cameras: list of camera names granted directly (or "*")
+# Both are optional; a user with neither can log in but sees no cameras.
+# Tile order: direct cameras first, then each group's cameras in listed order.
 users:
   - username: admin
     password_hash: "$2y$10$REPLACE_THIS_WITH_A_REAL_HASH"
-    cameras: [Front, Backyard, Garage, Porch]
+    groups: [admins]
 
   - username: alice
     password_hash: "$2y$10$REPLACE_THIS_WITH_A_REAL_HASH"
-    cameras: [Front, Porch]
+    groups: [family]
+
+  - username: bob
+    password_hash: "$2y$10$REPLACE_THIS_WITH_A_REAL_HASH"
+    groups: [delivery]
+    cameras: [Garage]          # direct grant on top of the group

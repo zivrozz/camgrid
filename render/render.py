@@ -25,6 +25,11 @@ NGINX_VAR_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 # escaping. Restrict to a conservative token (htpasswd-safe, no ':', no newlines,
 # no whitespace) to prevent config injection from a malformed config.yaml.
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$")
+# Group names never reach a rendered file (groups are resolved to camera lists
+# here), but keep them to the same conservative token for readability.
+GROUP_RE = USERNAME_RE
+# A camera list of "*" (or containing "*") means every defined camera.
+ALL_CAMERAS = "*"
 
 
 def die(msg: str) -> None:
@@ -57,6 +62,17 @@ def validate(cfg: dict) -> None:
             die(f"camera {name} missing 'channel'")
         cam_names.add(name)
 
+    groups = cfg.get("groups") or {}
+    if not isinstance(groups, dict):
+        die("groups must be a mapping of group name -> camera list (or \"*\")")
+    for g, cams in groups.items():
+        if not isinstance(g, str) or not GROUP_RE.match(g):
+            die(
+                f"group name {g!r} is invalid: must be 1-32 chars, start with a letter/digit/underscore, "
+                "and contain only letters, digits, '_', '.', or '-'"
+            )
+        check_camera_list(cams, cam_names, f"group {g}")
+
     usernames = set()
     for user in cfg["users"]:
         u = user.get("username")
@@ -72,9 +88,53 @@ def validate(cfg: dict) -> None:
         usernames.add(u)
         if "password_hash" not in user:
             die(f"user {u} missing password_hash")
-        for cam in user.get("cameras", []):
-            if cam not in cam_names:
-                die(f"user {u} references undefined camera: {cam}")
+        check_camera_list(user.get("cameras"), cam_names, f"user {u}")
+        user_groups = user.get("groups") or []
+        if not isinstance(user_groups, list):
+            die(f"user {u}: groups must be a list of group names")
+        for g in user_groups:
+            if g not in groups:
+                die(f"user {u} references undefined group: {g}")
+
+
+def check_camera_list(cams, cam_names: set, owner: str) -> None:
+    """A camera list is null/[] (no cameras), "*" (all), or a list of names."""
+    if cams is None or cams == ALL_CAMERAS:
+        return
+    if not isinstance(cams, list):
+        die(f"{owner}: cameras must be a list of camera names or \"*\"")
+    for cam in cams:
+        if cam != ALL_CAMERAS and cam not in cam_names:
+            die(f"{owner} references undefined camera: {cam}")
+
+
+def expand_camera_list(cams, all_names: list) -> list:
+    if cams is None:
+        return []
+    if cams == ALL_CAMERAS or ALL_CAMERAS in cams:
+        return list(all_names)
+    return list(cams)
+
+
+def resolve_user_cameras(cfg: dict) -> None:
+    """
+    Replace each user's `cameras` with their effective list: direct cameras
+    first (in the order given), then each group's cameras in the order the
+    groups are listed. Duplicates are dropped, first occurrence wins. The
+    templates only ever see the resolved `user.cameras`, so the nginx ACL maps
+    and /api/me need no knowledge of groups.
+    """
+    all_names = [cam["name"] for cam in cfg["cameras"]]
+    groups = cfg.get("groups") or {}
+    for user in cfg["users"]:
+        effective = []
+        sources = [user.get("cameras")] + [groups[g] for g in (user.get("groups") or [])]
+        for cams in sources:
+            for cam in expand_camera_list(cams, all_names):
+                if cam not in effective:
+                    effective.append(cam)
+        user["cameras"] = effective
+        print(f"render: user {user['username']} -> {', '.join(effective) or '(no cameras)'}")
 
 
 def expand_rtsp_urls(cfg: dict) -> None:
@@ -148,6 +208,7 @@ def main() -> None:
         die(f"{CONFIG} not found — mount it from your config.yaml")
     cfg = yaml.safe_load(CONFIG.read_text())
     validate(cfg)
+    resolve_user_cameras(cfg)
     expand_rtsp_urls(cfg)
     render_templates(cfg)
     ensure_cert(cfg)

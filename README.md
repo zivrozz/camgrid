@@ -62,7 +62,7 @@ You do **not** need to be a Linux expert. If you can install Docker and edit a t
 **Configuration**
 - One **`config.yaml` file** is the source of truth for cameras, users, network settings, and TLS hostnames.
 - A small **init container regenerates MediaMTX, nginx, and htpasswd configs from `config.yaml`** on every startup. You never edit nginx by hand.
-- **Per-user, per-camera access control** — give Alice cameras 1 and 2, Bob cameras 3 and 4, admin all of them.
+- **Per-user, per-camera access control** — give Alice cameras 1 and 2, Bob cameras 3 and 4, admin all of them. Define **groups** (e.g. `family`, `staff`, `admins: "*"`) and assign users to them instead of repeating camera lists.
 - **HTTPS by default** — auto-generated self-signed certificate, with first-class support for [`mkcert`](https://github.com/FiloSottile/mkcert) so trusted-CA certs are one command away.
 
 **Stack**
@@ -265,6 +265,13 @@ cameras:
   - { name: Garage,   channel: 3 }
   - { name: Porch,    channel: 4 }
 
+groups:
+  # Optional. Named sets of cameras. Value is a list of camera names, or "*"
+  # (quoted) for every camera — including cameras you add later.
+  admins: "*"
+  family: [Front, Backyard, Porch]
+  delivery: [Front]
+
 users:
   # Required. One entry per person who should be able to log in.
   # Usernames must be 1-32 chars, start with a letter/digit/underscore, and
@@ -273,14 +280,22 @@ users:
   - username: admin
     # bcrypt hash. Generate with: htpasswd -nB admin
     password_hash: "$2y$10$..."
-    # List of camera names this user is allowed to view. Use [] for a user
-    # who should exist but currently have no access.
-    cameras: [Front, Backyard, Garage, Porch]
+    # Groups this user belongs to. They can view every camera in every group.
+    groups: [admins]
 
   - username: alice
     password_hash: "$2y$10$..."
-    cameras: [Front, Porch]
+    groups: [family]
+
+  - username: bob
+    password_hash: "$2y$10$..."
+    groups: [delivery]
+    # Optional direct grants, added on top of the groups. A user with neither
+    # groups nor cameras can log in but sees nothing.
+    cameras: [Garage]
 ```
+
+A user's effective cameras are the union of their direct `cameras` and the cameras of every group they're in. Tiles appear in that order: direct cameras first, then each group's cameras in the order the groups are listed. The render log (`docker compose logs config-render`) prints each user's resolved list.
 
 After saving changes to `config.yaml`, restart the stack so the init container re-renders the configs:
 
@@ -304,7 +319,7 @@ docker compose up -d
      - { name: Backyard, channel: 2 }
      - { name: NewCam,   channel: 5 }   # ← new line
    ```
-3. Add `NewCam` to the `cameras:` list of every user who should see it.
+3. Add `NewCam` to the group(s) that should see it (or to individual users' `cameras:` lists). Groups set to `"*"` pick it up automatically.
 4. `docker compose up -d`.
 
 ### Add a user
@@ -314,19 +329,25 @@ docker compose up -d
    htpasswd -nB alice
    ```
    Copy everything after the `:`.
-2. Append to `users:` in `config.yaml`:
+2. Append to `users:` in `config.yaml`, putting her in a group and/or granting cameras directly:
    ```yaml
+   groups:
+     admins: "*"
+     staff: [Front, Porch]
+
    users:
      - username: admin
        password_hash: "$2y$10$..."
-       cameras: [Front, Backyard, Garage, Porch]
+       groups: [admins]
      - username: alice
        password_hash: "$2y$10$..."
-       cameras: [Front, Porch]              # ← only the cameras Alice should see
+       groups: [staff]                      # ← only the cameras Alice should see
    ```
 3. `docker compose up -d`.
 
 Alice will now log in with her own password and see only Front and Porch. If she tries to navigate directly to `/Backyard/whep`, nginx returns `403 Forbidden`.
+
+To change what a whole set of people can see, edit the group's camera list once and re-run `docker compose up -d`.
 
 ### Remove a user / a camera
 
