@@ -5,6 +5,8 @@ using the Jinja2 templates in /templates. Generates a self-signed cert in
 
 Runs once as an init container; exits 0 on success, nonzero on failure.
 """
+import ipaddress
+import json
 import os
 import re
 import shutil
@@ -20,16 +22,47 @@ TEMPLATES = Path("/templates")
 RUNTIME = Path("/runtime")
 CERTS = Path("/certs")
 
-NGINX_VAR_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+# Camera names become nginx variable names ($<lowercased name>_ok), regexes in
+# the nginx routing map, URL path segments and MediaMTX path names — all without
+# escaping, so keep them to a plain identifier.
+CAMERA_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+# Compared lowercased. cam_request would collide with nginx's $cam_request_ok
+# routing variable; all / all_others are MediaMTX catch-all path names, which
+# would make MediaMTX serve that camera under *any* path.
+RESERVED_CAMERA_NAMES = {"cam_request", "all", "all_others"}
+
 # Usernames are substituted into nginx map blocks and htpasswd lines without
 # escaping. Restrict to a conservative token (htpasswd-safe, no ':', no newlines,
 # no whitespace) to prevent config injection from a malformed config.yaml.
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$")
+# These are keywords inside an nginx `map` block; as usernames they either stop
+# nginx from starting or are silently swallowed (the user's ACL line vanishes).
+RESERVED_USERNAMES = {"default", "hostnames", "include", "volatile"}
+USER_KEYS = {"username", "password_hash", "cameras", "groups"}
+
 # Group names never reach a rendered file (groups are resolved to camera lists
 # here), but keep them to the same conservative token for readability.
 GROUP_RE = USERNAME_RE
 # A camera list of "*" (or containing "*") means every defined camera.
 ALL_CAMERAS = "*"
+
+# password_hash lands in htpasswd as `user:hash`. Printable ASCII without ':' or
+# whitespace keeps it to one field on one line.
+HASH_SAFE_RE = re.compile(r"^[\x21-\x39\x3b-\x7e]+$")
+# What nginx:alpine can actually verify: bcrypt, apr1/md5, sha256/sha512 crypt, {SHA}/{SSHA}.
+HASH_KNOWN_RE = re.compile(
+    r"^(\$2[abxy]\$\d\d\$[./A-Za-z0-9]{53}|\$apr1\$.+|\$[156]\$.+|\{SS?HA\}.+)$"
+)
+
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+# Characters that would break out of (or be interpreted inside) a double-quoted
+# nginx string or the /api/me JSON: '"', backslash, nginx's `$`, control chars.
+UNSAFE_TEXT_RE = re.compile(r"""["\\$\x00-\x1f\x7f]""")
+
+IDENT_RULES = (
+    "must be 1-32 chars, start with a letter/digit/underscore, "
+    "and contain only letters, digits, '_', '.', or '-'"
+)
 
 
 def die(msg: str) -> None:
@@ -37,64 +70,192 @@ def die(msg: str) -> None:
     sys.exit(1)
 
 
+def warn(msg: str) -> None:
+    print(f"render: WARNING: {msg}", file=sys.stderr)
+
+
+class UniqueKeyLoader(yaml.SafeLoader):
+    """
+    SafeLoader that rejects duplicate mapping keys. Plain PyYAML silently keeps
+    the last one, so a group (or a user's `cameras:`) defined twice would have
+    one definition quietly discarded — not acceptable in a permissions file.
+    """
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node, deep=True)
+            try:
+                duplicate = key in seen
+                seen.add(key)
+            except TypeError:
+                continue  # unhashable key; the base class reports it properly
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key!r}", key_node.start_mark
+                )
+        return super().construct_mapping(node, deep)
+
+
+def load_config() -> dict:
+    try:
+        cfg = yaml.load(CONFIG.read_text(), Loader=UniqueKeyLoader)
+    except yaml.YAMLError as e:
+        die(f"config.yaml is not valid YAML: {e}")
+    if not isinstance(cfg, dict):
+        die("config.yaml must be a mapping with network / rtsp / cameras / users keys")
+    return cfg
+
+
+def check_text(value, what: str) -> None:
+    """Free-text values that get embedded in a quoted nginx or YAML string."""
+    if not isinstance(value, str) or UNSAFE_TEXT_RE.search(value):
+        die(f"{what} must be plain text without double quotes, backslashes, '$' or control characters")
+
+
 def validate(cfg: dict) -> None:
-    for key in ("network", "rtsp", "cameras", "users"):
+    for key, kind in (("network", dict), ("rtsp", dict), ("cameras", list), ("users", list)):
         if key not in cfg:
             die(f"config.yaml missing top-level key: {key}")
+        if not isinstance(cfg[key], kind):
+            die(f"config.yaml: {key} must be a {'mapping' if kind is dict else 'list'}")
 
-    if "lan_ip" not in cfg["network"]:
-        die("network.lan_ip is required (advertised as WebRTC ICE candidate)")
+    validate_network(cfg["network"])
 
-    if "url_template" not in cfg["rtsp"]:
+    if not isinstance(cfg["rtsp"].get("url_template"), str):
         die("rtsp.url_template is required")
 
-    if not cfg["cameras"]:
+    cam_names = validate_cameras(cfg["cameras"])
+    groups = validate_groups(cfg, cam_names)
+    validate_users(cfg["users"], cam_names, groups)
+
+
+def validate_network(net: dict) -> None:
+    if "lan_ip" not in net:
+        die("network.lan_ip is required (advertised as WebRTC ICE candidate)")
+    try:
+        ipaddress.ip_address(str(net["lan_ip"]))
+    except ValueError:
+        die(f"network.lan_ip {net['lan_ip']!r} is not a valid IP address")
+    hostname = net.get("hostname")
+    if hostname is not None and not (isinstance(hostname, str) and HOSTNAME_RE.fullmatch(hostname)):
+        die(f"network.hostname {hostname!r} is not a valid DNS name")
+    for key in ("realm", "title", "webrtc_allow_origin"):
+        if net.get(key) is not None:
+            check_text(net[key], f"network.{key}")
+
+
+def validate_cameras(cameras: list) -> set:
+    if not cameras:
         die("at least one camera must be defined")
 
-    cam_names = set()
-    for cam in cfg["cameras"]:
+    by_lower = {}
+    for cam in cameras:
+        if not isinstance(cam, dict):
+            die(f"camera entry {cam!r} must be a mapping with name and channel")
         name = cam.get("name")
-        if not name:
+        if name is None or name == "":
             die("every camera needs a name")
-        if not NGINX_VAR_RE.match(name.lower()):
-            die(f"camera name {name!r} must be alphanumeric (used as an nginx variable name)")
-        if "channel" not in cam:
+        if not isinstance(name, str):
+            die(f"camera name {name!r} must be a string — quote it in config.yaml")
+        if not CAMERA_RE.fullmatch(name):
+            die(
+                f"camera name {name!r} is invalid: must start with a letter and contain only "
+                "letters, digits and '_' (used as an nginx variable name and URL path)"
+            )
+        key = name.lower()
+        if key in RESERVED_CAMERA_NAMES:
+            die(f"camera name {name!r} is reserved (used internally by nginx/MediaMTX) — pick another")
+        # nginx variables are case-insensitive: Front and front would share one
+        # $front_ok ACL variable, and whoever may view one could view the other.
+        if key in by_lower:
+            die(
+                f"camera names {by_lower[key]!r} and {name!r} collide: names must be unique "
+                "ignoring letter case (they share one nginx ACL variable)"
+            )
+        by_lower[key] = name
+        if cam.get("channel") is None:
             die(f"camera {name} missing 'channel'")
-        cam_names.add(name)
+    return set(by_lower.values())
 
-    groups = cfg.get("groups") or {}
+
+def validate_groups(cfg: dict, cam_names: set) -> dict:
+    groups = cfg.get("groups")
+    if groups is None:
+        groups = {}
     if not isinstance(groups, dict):
-        die("groups must be a mapping of group name -> camera list (or \"*\")")
+        die('groups must be a mapping of group name -> camera list (or "*")')
     for g, cams in groups.items():
-        if not isinstance(g, str) or not GROUP_RE.match(g):
-            die(
-                f"group name {g!r} is invalid: must be 1-32 chars, start with a letter/digit/underscore, "
-                "and contain only letters, digits, '_', '.', or '-'"
-            )
+        if not isinstance(g, str) or not GROUP_RE.fullmatch(g):
+            die(f"group name {g!r} is invalid: {IDENT_RULES}")
         check_camera_list(cams, cam_names, f"group {g}")
+    return groups
 
-    usernames = set()
-    for user in cfg["users"]:
+
+def validate_users(users: list, cam_names: set, groups: dict) -> None:
+    by_lower = {}
+    used_groups = set()
+    for user in users:
+        if not isinstance(user, dict):
+            die(f"user entry {user!r} must be a mapping with username and password_hash")
         u = user.get("username")
-        if not u:
+        if u is None or u == "":
             die("every user needs a username")
-        if not isinstance(u, str) or not USERNAME_RE.match(u):
+        if not isinstance(u, str) or not USERNAME_RE.fullmatch(u):
+            die(f"username {u!r} is invalid: {IDENT_RULES}")
+        key = u.lower()
+        if key in RESERVED_USERNAMES:
+            die(f"username {u!r} is reserved (an nginx map keyword) — pick another")
+        # nginx `map` matches usernames case-insensitively, so Bob and bob would
+        # be one ACL entry (nginx refuses to start on the conflict).
+        if key in by_lower:
             die(
-                f"username {u!r} is invalid: must be 1-32 chars, start with a letter/digit/underscore, "
-                "and contain only letters, digits, '_', '.', or '-'"
+                f"duplicate user: {u}" if by_lower[key] == u else
+                f"usernames {by_lower[key]!r} and {u!r} collide: usernames must be unique ignoring letter case"
             )
-        if u in usernames:
-            die(f"duplicate user: {u}")
-        usernames.add(u)
-        if "password_hash" not in user:
-            die(f"user {u} missing password_hash")
+        by_lower[key] = u
+
+        unknown = sorted(str(k) for k in user.keys() - USER_KEYS)
+        if unknown:
+            warn(
+                f"user {u}: ignoring unknown key(s) {', '.join(unknown)} "
+                f"(known: {', '.join(sorted(USER_KEYS))}) — typo?"
+            )
+
+        check_password_hash(u, user.get("password_hash"))
         check_camera_list(user.get("cameras"), cam_names, f"user {u}")
-        user_groups = user.get("groups") or []
+
+        user_groups = user.get("groups")
+        if user_groups is None:
+            user_groups = []
         if not isinstance(user_groups, list):
-            die(f"user {u}: groups must be a list of group names")
+            die(f"user {u}: groups must be a list of group names, e.g. groups: [family]")
         for g in user_groups:
-            if g not in groups:
+            if not isinstance(g, str) or g not in groups:
                 die(f"user {u} references undefined group: {g}")
+            used_groups.add(g)
+
+    for g in sorted(groups.keys() - used_groups):
+        warn(f"group {g} is defined but no user is in it")
+
+
+def check_password_hash(u: str, h) -> None:
+    if h is None:
+        die(f"user {u} missing password_hash")
+    if not isinstance(h, str) or not HASH_SAFE_RE.fullmatch(h):
+        die(
+            f"user {u}: password_hash must be a single hash string with no spaces or ':' "
+            f"(run `htpasswd -nB {u}` and copy only the part after the colon)"
+        )
+    if h.startswith("{PLAIN}"):
+        warn(f"user {u}: password_hash is a {{PLAIN}} plaintext password — use `htpasswd -nB {u}` instead")
+    elif not HASH_KNOWN_RE.fullmatch(h):
+        warn(
+            f"user {u}: password_hash is not a recognized hash (placeholder or plaintext?) — "
+            f"this user will not be able to log in. Generate one with `htpasswd -nB {u}`"
+        )
 
 
 def check_camera_list(cams, cam_names: set, owner: str) -> None:
@@ -102,9 +263,11 @@ def check_camera_list(cams, cam_names: set, owner: str) -> None:
     if cams is None or cams == ALL_CAMERAS:
         return
     if not isinstance(cams, list):
-        die(f"{owner}: cameras must be a list of camera names or \"*\"")
+        die(f'{owner}: cameras must be a list of camera names or "*"')
     for cam in cams:
-        if cam != ALL_CAMERAS and cam not in cam_names:
+        if cam == ALL_CAMERAS:
+            continue
+        if not isinstance(cam, str) or cam not in cam_names:
             die(f"{owner} references undefined camera: {cam}")
 
 
@@ -141,6 +304,9 @@ def expand_rtsp_urls(cfg: dict) -> None:
     user = os.environ.get("RTSP_USER", "")
     pw = os.environ.get("RTSP_PASS", "")
     template = cfg["rtsp"]["url_template"]
+    for var, value in (("RTSP_USER", user), ("RTSP_PASS", pw)):
+        if "${%s}" % var in template and not value:
+            warn(f"rtsp.url_template uses ${{{var}}} but {var} is empty — check .env")
     for cam in cfg["cameras"]:
         cam["source"] = (
             template
@@ -158,6 +324,10 @@ def render_templates(cfg: dict) -> None:
         lstrip_blocks=True,
         keep_trailing_newline=True,
     )
+    # JSON string syntax is valid YAML double-quoted scalar syntax. Used for
+    # values we don't control the alphabet of (RTSP URLs carry the camera
+    # password), so a quote in one can't end the string and inject YAML.
+    env.filters["yamlstr"] = lambda v: json.dumps(str(v), ensure_ascii=False)
 
     RUNTIME.mkdir(parents=True, exist_ok=True)
 
@@ -206,7 +376,7 @@ def ensure_cert(cfg: dict) -> None:
 def main() -> None:
     if not CONFIG.exists():
         die(f"{CONFIG} not found — mount it from your config.yaml")
-    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg = load_config()
     validate(cfg)
     resolve_user_cameras(cfg)
     expand_rtsp_urls(cfg)

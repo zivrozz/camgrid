@@ -255,8 +255,10 @@ rtsp:
   url_template: "rtsp://${RTSP_USER}:${RTSP_PASS}@192.168.1.20:554/cam/realmonitor?channel={channel}&subtype=1"
 
 cameras:
-  # Required. List of cameras you want to view. The name is used in URLs
-  # (/Front/whep), nginx variable names, and per-user ACLs, so keep it
+  # Required. List of cameras you want to view. Names must be unique even
+  # ignoring upper/lower case (Front and front count as the same name).
+  # The name is used in URLs (/Front/whep), nginx variable names, and
+  # per-user ACLs, so keep it
   # alphanumeric (letters and digits only — no spaces, no special characters).
   # Channel is whatever your camera or NVR uses to identify the stream;
   # most NVRs are 1-indexed.
@@ -277,6 +279,7 @@ users:
   # Usernames must be 1-32 chars, start with a letter/digit/underscore, and
   # contain only letters, digits, '_', '.', or '-'. They are substituted into
   # nginx config and htpasswd without escaping, so other characters are rejected.
+  # Usernames must be unique ignoring upper/lower case; logging in is case-sensitive.
   - username: admin
     # bcrypt hash. Generate with: htpasswd -nB admin
     password_hash: "$2y$10$..."
@@ -442,9 +445,10 @@ Edits to `web/index.html` are picked up live — just **reload the page in your 
 
 **What this protects against:**
 
-- Anyone on your LAN who doesn't know the password can't see any cameras (HTTP Basic Auth on nginx).
-- An authenticated user who only has access to camera A can't see cameras B, C, or D — even by manually constructing URLs (per-camera ACL in nginx, enforced at the `/<camera>/whep` reverse proxy).
-- MediaMTX's HTTP signaling port (8889) is bound to localhost on the container. Nobody on the LAN can hit it directly to bypass authentication.
+- Anyone on your LAN who doesn't know the password can't see any cameras (HTTP Basic Auth on nginx). Nothing is answered before the password is verified — not the camera list, not who is allowed to see what; every request without valid credentials gets the same `401`.
+- An authenticated user who only has access to camera A can't see cameras B, C, or D — even by manually constructing URLs (per-camera ACL in nginx, enforced at the `/<camera>/whep` reverse proxy). Only the exact paths `/<camera>/whep` and `/<camera>/whep/<session>` are accepted; encoded or `../`-style variants are rejected with `403`.
+- MediaMTX's HTTP signaling port (8889), its API (9997) and its RTSP re-serve port (8554) are bound to localhost. Nobody on the LAN can hit them directly to bypass authentication. **Don't change `rtspAddress` to listen on the LAN** — MediaMTX doesn't ask RTSP viewers for a password, so anyone could open any camera in VLC.
+- `config.yaml` is validated strictly before anything starts: duplicate or case-colliding camera names and usernames, undefined groups/cameras, duplicate YAML keys and malformed password hashes stop the stack with a clear error instead of producing a subtly wrong ACL. Check `docker compose logs config-render` for `WARNING` lines too (typo'd keys, placeholder hashes, unused groups).
 - HTTPS encrypts both the page and the WebRTC signaling traffic. Media flows over UDP/SRTP, also encrypted (DTLS-SRTP — automatic in WebRTC).
 
 **What this does *not* protect against:**
@@ -452,6 +456,7 @@ Edits to `web/index.html` are picked up live — just **reload the page in your 
 - Anyone with administrative access to the Docker host has the keys to everything.
 - HTTP Basic Auth sends a base64-encoded username/password on every request. If a network attacker can capture traffic AND your TLS is misconfigured or your CA is compromised, they can read credentials. **Don't expose this to the open internet** without an additional layer (VPN, mTLS, OAuth proxy).
 - The viewer page is one big admin surface — there's no "audit log", no rate-limit on logins, no account lockout. For a hostile LAN, layer Fail2Ban or an HTTP-aware reverse proxy in front.
+- Every logged-in user can see the *names* and online status of all cameras (the health indicator reads MediaMTX's path list), even ones they can't view. Don't put secrets in camera names.
 
 UDP port 8189 (WebRTC media) stays open on the LAN — that's required for WebRTC to work. It's safe because the media stream's DTLS key fingerprint is exchanged inside the (authenticated) WHEP signaling response. An attacker who hasn't authenticated can't decrypt anything they send to that port.
 

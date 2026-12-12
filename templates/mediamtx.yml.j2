@@ -5,14 +5,18 @@ logDestinations: [stdout]
 webrtc: yes
 webrtcAddress: 127.0.0.1:8889
 webrtcEncryption: no
-webrtcAllowOrigin: '{{ network.webrtc_allow_origin | default("*") }}'
+webrtcAllowOrigin: {{ network.webrtc_allow_origin | default("*") | yamlstr }}
 webrtcICEUDPMuxAddress: :8189
 # LAN IP that ICE candidates advertise. Required because webrtcAddress is localhost.
-webrtcAdditionalHosts: [{{ network.lan_ip }}]
+webrtcAdditionalHosts: [{{ network.lan_ip | yamlstr }}]
 
-# RTSP server kept on for debugging (vlc rtsp://<lan_ip>:8554/<cam>).
+# RTSP re-serve, kept for debugging FROM THE DOCKER HOST ONLY:
+#   ffplay rtsp://127.0.0.1:8554/<cam>
+# Bound to localhost on purpose. MediaMTX does not authenticate RTSP readers by
+# default, so listening on the LAN (":8554") would let anyone on the network
+# open any camera in VLC — bypassing nginx's passwords and per-camera ACLs.
 rtsp: yes
-rtspAddress: :8554
+rtspAddress: 127.0.0.1:8554
 rtmp: no
 hls: no
 srt: no
@@ -22,7 +26,7 @@ apiAddress: 127.0.0.1:9997
 
 paths:
 {% for cam in cameras %}
-  {{ cam.name }}:
-    source: '{{ cam.source }}'
+  "{{ cam.name }}":
+    source: {{ cam.source | yamlstr }}
     sourceOnDemand: yes
 {% endfor %}

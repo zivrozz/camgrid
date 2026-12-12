@@ -34,7 +34,8 @@ rtsp:
   url_template: "rtsp://${RTSP_USER}:${RTSP_PASS}@192.168.1.20:554/cam/realmonitor?channel={channel}&subtype=1"
 
 # Camera names must be alphanumeric (used as nginx variable names) and are
-# case-sensitive in URLs. Channel is whatever your NVR uses (often 1-indexed).
+# case-sensitive in URLs, but must be unique ignoring case (Front and front
+# collide). Channel is whatever your NVR uses (often 1-indexed).
 cameras:
   - { name: Front,    channel: 1 }
   - { name: Backyard, channel: 2 }
@@ -52,7 +53,8 @@ groups:
 
 # Usernames must be 1-32 chars, start with a letter/digit/underscore, and contain
 # only letters, digits, '_', '.', or '-' (substituted into nginx config & htpasswd
-# without escaping, so colons/whitespace/newlines are rejected).
+# without escaping, so colons/whitespace/newlines are rejected). They must be
+# unique ignoring case (Bob and bob collide); logging in is case-sensitive.
 # password_hash is a bcrypt hash. Generate one with:
 #   htpasswd -nB <username>
 # (the ':' separator is stripped — copy only the part after the colon)
